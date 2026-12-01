@@ -1,5 +1,6 @@
 const UUID_PATTERN = /^(?:[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/i;
 const IGN_PATTERN = /^[a-z0-9_]{1,16}$/i;
+const LOGIN_PATTERN = /^[a-z\d](?:[a-z\d]|-(?=[a-z\d])){0,38}$/i;
 
 class RequestError extends Error {}
 
@@ -7,7 +8,7 @@ function isCapeRequest(title) {
   return /^Cape Request(?::|$)/.test(title);
 }
 
-function parseRequest(body) {
+function parseRequest(body, { fromBot = false } = {}) {
   const fields = new Map();
   const sections = (body || '').replace(/\r\n/g, '\n').split(/^### /m).slice(1);
   for (const section of sections) {
@@ -18,6 +19,7 @@ function parseRequest(body) {
     fields.set(heading, value === '_No response_' ? '' : value);
   }
   const headings = ['Discord Username', 'Minecraft IGN', 'GTNH Roles'];
+  if (fromBot && fields.has('GitHub Username')) headings.push('GitHub Username');
   if (fields.size !== headings.length || headings.some(heading => !fields.has(heading))) {
     throw new RequestError('Please use the cape request form and keep its three field headings intact.');
   }
@@ -27,7 +29,9 @@ function parseRequest(body) {
   if (!IGN_PATTERN.test(ign)) throw new RequestError('Minecraft IGN must contain 1–16 letters, numbers, or underscores.');
   if (discord.length > 100 || /[\x00-\x1f\x7f`]/.test(discord)) throw new RequestError('Discord Username must be a single line of at most 100 characters without backticks.');
   if (role !== 'GTNH Developer') throw new RequestError('Select GTNH Developer from the role dropdown.');
-  return { ign, discord, role };
+  const requester = fields.has('GitHub Username') ? fields.get('GitHub Username').replace(/^@/, '') : null;
+  if (requester !== null && !LOGIN_PATTERN.test(requester)) throw new RequestError('GitHub Username must be a GitHub login.');
+  return { ign, discord, role, requester };
 }
 
 async function resolveProfile(request, fetchProfile = globalThis.fetch) {
@@ -99,7 +103,7 @@ async function run({ github, context, core, fetch = globalThis.fetch }) {
     const { data: issue } = await github.rest.issues.get(issueParams);
     if (issue.pull_request || issue.state !== 'open' || !isCapeRequest(issue.title)) return;
     snapshot = { title: issue.title, body: issue.body };
-    const request = parseRequest(issue.body);
+    const request = parseRequest(issue.body, { fromBot: issue.user.type === 'Bot' });
     const profile = await resolveProfile(request, fetch);
     if (!await stillCurrent()) return;
     const title = `Cape Request: ${profile.name}`;
@@ -108,12 +112,13 @@ async function run({ github, context, core, fetch = globalThis.fetch }) {
       snapshot.title = title;
     }
     if (!await stillCurrent()) return;
-    const { data: master } = await github.rest.git.getRef({ ...repo, ref: 'heads/master' });
-    const file = await readFile(master.object.sha);
+    const base = context.payload.repository.default_branch;
+    const { data: baseRef } = await github.rest.git.getRef({ ...repo, ref: `heads/${base}` });
+    const file = await readFile(baseRef.object.sha);
     const updated = addCape(file.content, profile);
     if (updated === null) {
       if (!await stillCurrent()) return;
-      await feedback(`\`${profile.name}\` (\`${profile.id}\`) already has a capedev entry in master. Closing as not planned because no addition is needed.`);
+      await feedback(`\`${profile.name}\` (\`${profile.id}\`) already has a capedev entry in ${base}. Closing as not planned because no addition is needed.`);
       if (await stillCurrent()) {
         await github.rest.issues.update({ ...issueParams, state: 'closed', state_reason: 'not_planned' });
       }
@@ -128,10 +133,10 @@ async function run({ github, context, core, fetch = globalThis.fetch }) {
       branchSha = (await github.rest.git.getRef({ ...repo, ref: `heads/${branch}` })).data.object.sha;
     } catch (error) {
       if (error.status !== 404) throw error;
-      await github.rest.git.createRef({ ...repo, ref: `refs/heads/${branch}`, sha: master.object.sha });
-      branchSha = master.object.sha;
+      await github.rest.git.createRef({ ...repo, ref: `refs/heads/${branch}`, sha: baseRef.object.sha });
+      branchSha = baseRef.object.sha;
     }
-    const branchFile = branchSha === master.object.sha ? file : await readFile(branchSha);
+    const branchFile = branchSha === baseRef.object.sha ? file : await readFile(branchSha);
     const branchUpdate = addCape(branchFile.content, profile);
     if (branchUpdate !== null) {
       await github.rest.repos.createOrUpdateFileContents({
@@ -141,12 +146,12 @@ async function run({ github, context, core, fetch = globalThis.fetch }) {
       });
     }
     const { data: pr } = await github.rest.pulls.create({
-      ...repo, base: 'master', head: branch,
+      ...repo, base, head: branch,
       title: `Add Developer Cape for ${profile.name}`,
       body: [
         `Closes #${issueNumber}`,
         '',
-        `GitHub Username: @${issue.user.login}`,
+        `GitHub Username: @${request.requester || issue.user.login}`,
         `Minecraft IGN: \`${profile.name}\``,
         `Minecraft UUID: \`${profile.id}\``,
         `Discord Username: ${request.discord ? `\`${request.discord}\`` : 'Not provided'}`,
