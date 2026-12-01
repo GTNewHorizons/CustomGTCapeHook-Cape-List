@@ -19,7 +19,7 @@ jobs:
       - name: Check out trusted automation
         uses: actions/checkout@v6
         with:
-          ref: master
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - name: Process cape request
         uses: actions/github-script@v8
